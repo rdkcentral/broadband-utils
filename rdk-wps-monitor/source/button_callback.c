@@ -24,6 +24,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <syslog.h>
 #include "../include/button_callback.h"
 #include "../include/utils.h"
@@ -34,19 +35,130 @@
 
 pthread_mutex_t wps_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef UWM_CTRL_WPS_SUPPORT
+/* Held for a whole window and for every close sequence, so they never overlap. */
+pthread_mutex_t onboarding_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#define ONBOARDING_WINDOW_SECONDS 120
+#define ONBOARDING_SHUTDOWN_CLOSE_ATTEMPTS 3
+#endif // UWM_CTRL_WPS_SUPPORT
+
 #define WPS_DELAY 60 // 60 seconds delay between presses
 
-void set_wps_push_button(rbusHandle_t handle, const char* param) {
-    pthread_mutex_lock(&wps_mutex);
+static bool set_wps_pbc_bool(rbusHandle_t handle, const char *param, bool value)
+{
+    rbusError_t err;
 
-    rbusError_t err = rbus_setBoolean(handle, param, true);
+    pthread_mutex_lock(&wps_mutex);
+    err = rbus_setBoolean(handle, param, value);
+    pthread_mutex_unlock(&wps_mutex);
+
     if (err != RBUS_ERROR_SUCCESS) {
-        printf("Failed to set %s: %d\n", param, err);
-    } else {
-        printf("Successfully set %s.\n", param);
+        log_message(LOG_ERR, "Failed to set %s=%s: %d", param, value ? "true" : "false", err);
+        return false;
     }
 
-    pthread_mutex_unlock(&wps_mutex);
+    return true;
+}
+
+#ifdef UWM_CTRL_WPS_SUPPORT
+static bool open_onboarding_vaps(rbusHandle_t handle)
+{
+    bool ok = true;
+
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.AccessPoint.6.WPS.Enable", true);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.SSID.6.Enable", true);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.AccessPoint.6.Enable", true);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.AccessPoint.6.WPS.X_CISCO_COM_ActivatePushButton", true);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.ApplyAccessPointSettings", true);
+    return ok;
+}
+
+static bool close_onboarding_vaps(rbusHandle_t handle)
+{
+    bool ok = true;
+
+    /* Cancel is best-effort: HAL rejects it when no PBC session is active. */
+    (void)set_wps_pbc_bool(handle, "Device.WiFi.AccessPoint.6.WPS.X_CISCO_COM_CancelSession", true);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.AccessPoint.6.WPS.Enable", false);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.AccessPoint.6.Enable", false);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.SSID.6.Enable", false);
+    ok &= set_wps_pbc_bool(handle, "Device.WiFi.ApplyAccessPointSettings", true);
+    return ok;
+}
+
+static bool close_onboarding_vaps_retry()
+{
+    unsigned int attempt = 0;
+
+    while(1) {
+        rbusHandle_t handle = NULL;
+        bool ok = false;
+
+        attempt++;
+        if (rbus_open(&handle, "wps_onboarding_teardown") == RBUS_ERROR_SUCCESS) {
+            ok = close_onboarding_vaps(handle);
+            rbus_close(handle);
+        } else {
+            log_message(LOG_ERR, "Unable to open RBus for onboarding teardown");
+        }
+
+        if (ok) {
+            return true;
+        }
+        if (attempt >= ONBOARDING_SHUTDOWN_CLOSE_ATTEMPTS) {
+            log_message(LOG_ERR, "Onboarding teardown failed after %d attempts", ONBOARDING_SHUTDOWN_CLOSE_ATTEMPTS);
+            return false;
+        }
+
+        log_message(LOG_ERR, "Onboarding teardown incomplete; retrying");
+        sleep(1);
+    }
+}
+
+/* Open the onboarding VAPs, keep them open for the window, then disable them. */
+static bool run_onboarding_window(rbusHandle_t handle)
+{
+    bool opened;
+
+    if (pthread_mutex_trylock(&onboarding_mutex) != 0) {
+        log_message(LOG_INFO, "Onboarding window or cleanup already running; ignoring press");
+        return false;
+    }
+
+    opened = open_onboarding_vaps(handle);
+    if (opened) {
+        log_message(LOG_INFO, "Onboarding VAPs opened for %d seconds", ONBOARDING_WINDOW_SECONDS);
+
+        sleep(ONBOARDING_WINDOW_SECONDS);
+        log_message(LOG_INFO, "WPS onboarding window ended");
+    } else {
+        log_message(LOG_ERR, "Failed to open onboarding VAPs; tearing down");
+    }
+
+    (void)close_onboarding_vaps_retry();
+    pthread_mutex_unlock(&onboarding_mutex);
+    return opened;
+}
+#endif // UWM_CTRL_WPS_SUPPORT
+
+void cleanup_onboarding_vaps(void)
+{
+#if defined UWM_CTRL_WPS_SUPPORT
+    pthread_mutex_lock(&onboarding_mutex);
+    (void)close_onboarding_vaps_retry();
+    pthread_mutex_unlock(&onboarding_mutex);
+#endif
+}
+
+void set_wps_push_button(rbusHandle_t handle, const char* param) {
+    bool err = set_wps_pbc_bool(handle, param, true);
+
+    if (!err) {
+        log_message(LOG_ERR, "Failed to set %s", param);
+    } else {
+        log_message(LOG_INFO, "Successfully set %s.", param);
+    }
 }
 
 // The active callback function
@@ -58,33 +170,43 @@ void default_button_callback(const char *device, int button_code, int value) {
     log_message(LOG_INFO, "Device: %s, Button %d %s", 
            device, button_code, action);
 
-    rbusHandle_t handle;
+    rbusHandle_t handle = NULL;
     rbusError_t err;
     char button_name[32];
+
+    /* Act on the press only, so its release or autorepeat does not start another cycle. */
+    if (value != 1) {
+        return;
+    }
+
     snprintf(button_name, sizeof(button_name), "wps_button_%d", button_code);
 
     // Initialize RBus
     //err = rbus_open(&handle, "wps_push_button");
     err = rbus_open(&handle, button_name);
     if (err != RBUS_ERROR_SUCCESS) {
-        printf("Failed to initialize RBus: %d\n", err);
+        log_message(LOG_ERR, "Failed to initialize RBus: %d", err);
+        return;
     }
 
-#ifdef CONFIG_EXTENDER
-     // Set WPS Push Button for Station Interface
-     log_message(LOG_INFO, "WPS button pressed on device %s - triggering WPS action for station", device);
-     set_wps_push_button(handle, "Device.WiFi.AccessPoint.16.WPS.X_CISCO_COM_ActivatePushButton");
-#else
-     // Set WPS Push Button for Access Point 1
-     log_message(LOG_INFO, "WPS button pressed on device %s - triggering WPS action for 2G", device);
-     set_wps_push_button(handle, "Device.WiFi.AccessPoint.1.WPS.X_CISCO_COM_ActivatePushButton");
- 
-     // Set WPS Push Button for Access Point 2
-     log_message(LOG_INFO, "WPS button pressed on device %s - triggering WPS action for 5G", device);
-     set_wps_push_button(handle, "Device.WiFi.AccessPoint.2.WPS.X_CISCO_COM_ActivatePushButton");
-#endif
+#ifdef UWM_EXT_WPS_SUPPORT
+    log_message(LOG_INFO, "WPS button pressed on device %s - triggering extender station WPS", device);
+    set_wps_push_button(handle, "Device.WiFi.AccessPoint.16.WPS.X_CISCO_COM_ActivatePushButton");
     sleep(WPS_DELAY);
+#elif defined UWM_CTRL_WPS_SUPPORT
+    log_message(LOG_INFO, "WPS button pressed on device %s - opening dedicated onboarding VAPs", device);
+    if (!run_onboarding_window(handle)) {
+        log_message(LOG_ERR, "Onboarding window did not run");
+    }
+#else
+    log_message(LOG_INFO, "WPS button pressed on device %s - triggering WPS action for 2G", device);
+    set_wps_push_button(handle, "Device.WiFi.AccessPoint.1.WPS.X_CISCO_COM_ActivatePushButton");
 
+    // Set WPS Push Button for Access Point 2
+    log_message(LOG_INFO, "WPS button pressed on device %s - triggering WPS action for 5G", device);
+    set_wps_push_button(handle, "Device.WiFi.AccessPoint.2.WPS.X_CISCO_COM_ActivatePushButton");
+    sleep(WPS_DELAY);
+#endif
     // Close RBus
     rbus_close(handle);
 }
