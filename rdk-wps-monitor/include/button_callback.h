@@ -62,4 +62,11 @@ void register_button_callback(button_callback callback);
  */
 button_callback get_button_callback(void);
 
+/**
+ * @brief Disable the dedicated gateway onboarding VAPs on shutdown.
+ *
+ * No-op on extender builds.
+ */
+void cleanup_onboarding_vaps(void);
+
 #endif /* BUTTON_CALLBACK_H */

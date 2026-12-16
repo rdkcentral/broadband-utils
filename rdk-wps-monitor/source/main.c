@@ -105,13 +105,13 @@ int main(int argc, char *argv[]) {
     
     // Scan for existing input devices and start monitoring
     scan_existing_devices();
-    
+
     // Register custom callback if requested
     if (use_custom_callback) {
         log_message(LOG_INFO, "Using custom WPS button callback");
         register_button_callback(custom_wps_button_callback);
     }
-    
+
     // Start the netlink monitoring thread
     if (start_netlink_monitor(&netlink_thread) < 0) {
         log_message(LOG_ERR, "Failed to start netlink monitoring thread, exiting");
@@ -145,6 +145,8 @@ int main(int argc, char *argv[]) {
     
     // Clean up device monitoring
     device_monitor_cleanup();
+
+    cleanup_onboarding_vaps();
     
     // Remove PID file
     if (daemon_mode) {
