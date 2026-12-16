@@ -36,9 +36,24 @@ int main() {
         {"lan1", 0x01, 0x01},
         {"lan2", 0x01, 0x02},
         {"lan3", 0x01, 0x03},
-        {"wifi0", 0x02, 0x00},
-        {"wifi1", 0x02, 0x01},
-        {"wifi2", 0x02, 0x02}
+        {"wifi0", 0x02, 0x10},
+        {"wifi1", 0x02, 0x20},
+        {"wifi2", 0x02, 0x30},
+#if defined(_EM_BUILD_)
+        {"wifi0.1", 0x02, 0x11},
+        {"wifi0.2", 0x02, 0x12},
+        {"wifi1.1", 0x02, 0x21},
+        {"wifi1.2", 0x02, 0x22},
+        {"wifi1.3", 0x02, 0x23},
+        {"wifi2.1", 0x02, 0x31},
+        {"wifi2.2", 0x02, 0x32},
+        {"wifi2.3", 0x02, 0x33},
+#endif	
+        {"brlan0", 0x03, 0x00},
+#if defined(_EM_BUILD_) && defined(UWM_CTRL_WPS_SUPPORT)
+        // Keep last: MAC's last byte uses the vector position, so existing entries must not shift
+        {"wifi1.4", 0x02, 0x24}
+#endif // _EM_BUILD_ && UWM_CTRL_WPS_SUPPORT
     };
     
     // Read serial number
